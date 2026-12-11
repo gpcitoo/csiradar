@@ -106,26 +106,45 @@ data class RadarUiState(
         learnedGain: Float
     ): Float {
         val base = if (isRoomCalibrated) {
-            val threshold = (noiseFloor + noiseStd * 1.5f + 0.02f).coerceIn(0.02f, 0.85f)
-            ((raw - threshold) / (1f - threshold)).coerceIn(0f, 1f)
+            val threshold = (noiseFloor + noiseStd * 1.8f + 0.025f).coerceIn(0.03f, 0.85f)
+            if (raw <= threshold) {
+                0f
+            } else {
+                ((raw - threshold) / (1f - threshold)).coerceIn(0f, 1f)
+            }
         } else {
-            raw.coerceIn(0f, 1f)
+            val uncalibratedFloor = 0.04f
+            if (raw <= uncalibratedFloor) {
+                0f
+            } else {
+                ((raw - uncalibratedFloor) / (1f - uncalibratedFloor)).coerceIn(0f, 1f)
+            }
         }
         return (base * learnedGain).coerceIn(0f, 1f)
     }
 
     val n1: Float
-        get() = (calibratedIntensity(node1Intensity, emptyRoomNoiseN1, emptyRoomStdN1, learnedGainN1) * sensitivity)
-            .coerceIn(0f, 1f)
+        get() {
+            val v = (calibratedIntensity(node1Intensity, emptyRoomNoiseN1, emptyRoomStdN1, learnedGainN1) * sensitivity)
+                .coerceIn(0f, 1f)
+            return if (v < 0.05f) 0f else v
+        }
 
     val n2: Float
-        get() = (calibratedIntensity(node2Intensity, emptyRoomNoiseN2, emptyRoomStdN2, learnedGainN2) * sensitivity)
-            .coerceIn(0f, 1f)
+        get() {
+            val v = (calibratedIntensity(node2Intensity, emptyRoomNoiseN2, emptyRoomStdN2, learnedGainN2) * sensitivity)
+                .coerceIn(0f, 1f)
+            return if (v < 0.05f) 0f else v
+        }
 
-    val activity: Float get() = maxOf(n1, n2).coerceIn(0f, 1f)
+    val activity: Float
+        get() {
+            val maxVal = maxOf(n1, n2).coerceIn(0f, 1f)
+            return if (maxVal < 0.06f) 0f else maxVal
+        }
 
     fun computeInstantSpatialWeights(): Triple<Float, Float, Float> {
-        if (activity < 0.04f) {
+        if (activity < 0.06f) {
             return Triple(0f, 0f, 0f)
         }
 
@@ -154,7 +173,7 @@ data class RadarUiState(
         get() = smoothedWeights
 
     fun computeInstantTargetPos(): Offset {
-        if (activity < 0.03f) {
+        if (activity < 0.06f) {
             return Offset(0f, 0.18f)
         }
         val (wR, w1, w2) = computeInstantSpatialWeights()
@@ -176,7 +195,7 @@ data class RadarUiState(
         get() {
             val list = mutableListOf<DetectionEcho>()
 
-            if (activity >= 0.04f) {
+            if (activity >= 0.06f) {
                 list.add(
                     DetectionEcho(
                         id = "primary",
@@ -188,7 +207,7 @@ data class RadarUiState(
                 )
             }
 
-            if (n1 >= 0.10f) {
+            if (n1 >= 0.08f) {
                 val nearN1 = Offset(
                     x = (node1Pos.x * 0.82f + routerPos.x * 0.18f).coerceIn(-0.84f, 0.84f),
                     y = (node1Pos.y * 0.82f + routerPos.y * 0.18f).coerceIn(-0.82f, 0.82f)
@@ -203,7 +222,7 @@ data class RadarUiState(
                 )
             }
 
-            if (n2 >= 0.10f) {
+            if (n2 >= 0.08f) {
                 val nearN2 = Offset(
                     x = (node2Pos.x * 0.82f + routerPos.x * 0.18f).coerceIn(-0.84f, 0.84f),
                     y = (node2Pos.y * 0.82f + routerPos.y * 0.18f).coerceIn(-0.82f, 0.82f)
@@ -218,7 +237,7 @@ data class RadarUiState(
                 )
             }
 
-            if (n1 >= 0.18f && n2 >= 0.18f) {
+            if (n1 >= 0.16f && n2 >= 0.16f) {
                 val crossPos = Offset(
                     x = ((node1Pos.x + node2Pos.x) * 0.5f).coerceIn(-0.75f, 0.75f),
                     y = ((node1Pos.y + node2Pos.y + routerPos.y) / 3f).coerceIn(-0.72f, 0.72f)
@@ -558,8 +577,8 @@ class UdpRadarListener(
         val (instWR, instW1, instW2) = state.computeInstantSpatialWeights()
         val (prevWR, prevW1, prevW2) = state.smoothedWeights
 
-        val posAlpha = if (state.activity >= 0.08f) 0.28f else 0.12f
-        val weightAlpha = 0.25f
+        val posAlpha = if (state.activity >= 0.06f) 0.42f else 0.16f
+        val weightAlpha = 0.35f
 
         val nextPos = Offset(
             x = (1f - posAlpha) * state.smoothedTargetPos.x + posAlpha * instantPos.x,
@@ -610,7 +629,7 @@ class UdpRadarListener(
             val aiUpdated = applyOnlineLearning(baseUpdated, id, intensity)
             val smoothedState = smoothTargetAndWeights(aiUpdated)
 
-            val nextTrail = if (smoothedState.activity >= 0.08f) {
+            val nextTrail = if (smoothedState.activity >= 0.06f) {
                 val pt = smoothedState.targetPos
                 val lastPt = smoothedState.trailHistory.lastOrNull()
                 val movedEnough = lastPt == null ||

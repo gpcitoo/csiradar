@@ -25,24 +25,26 @@ WiFiUDP udp;
 static volatile float g_intensity = 0.0f;
 static volatile uint32_t g_csi_packets = 0;
 
-// Variables de calibración y filtrado CSI
-static float g_prev_mean_amp = -1.0f;
-static float g_noise_floor = 0.02f;
-static uint32_t g_calib_count = 0;
-static float g_calib_sum = 0.0f;
-static const uint32_t CALIB_SAMPLES = 25; // Muestras iniciales para aprender el piso del cuarto
+// Ventana corta y calibración rápida para menor latencia
+static float g_base_amp = -1.0f;
+static float g_noise_floor = 0.015f;
+static float g_win_energy_sum = 0.0f;
+static uint32_t g_win_count = 0;
+static const uint32_t WIN_SIZE = 2;
+
+static uint32_t g_calib_windows = 0;
+static float g_calib_energy_sum = 0.0f;
+static const uint32_t CALIB_WINDOWS = 6;
 
 void updateLedFromIntensity(float val) {
     float t = val;
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
 
-    // Blanco (255, 255, 255) cuando t = 0 -> Rojo puro (255, 0, 0) cuando t = 1
     uint8_t r = 255;
     uint8_t gb = (uint8_t)roundf(255.0f * (1.0f - t));
-
-    // Brillo suave: un poco más tenue en reposo, más vivo al acercarse/detectar
     uint8_t brightness = (uint8_t)roundf(35.0f + t * 145.0f);
+
     rgbLed.setBrightness(brightness);
     rgbLed.setPixelColor(0, rgbLed.Color(r, gb, gb));
     rgbLed.show();
@@ -64,48 +66,54 @@ void IRAM_ATTR onCsiReceived(void *ctx, wifi_csi_info_t *info) {
     float meanAmp = sumAmp / n;
     g_csi_packets++;
 
-    if (g_prev_mean_amp < 0.0f) {
-        g_prev_mean_amp = meanAmp;
+    if (g_base_amp < 0.0f) {
+        g_base_amp = meanAmp;
         return;
     }
 
-    // Cambio relativo entre tramas CSI consecutivas
-    float delta = fabsf(meanAmp - g_prev_mean_amp) / (g_prev_mean_amp + 0.001f);
-    g_prev_mean_amp = 0.55f * g_prev_mean_amp + 0.45f * meanAmp;
+    float relDev = fabsf(meanAmp - g_base_amp) / (g_base_amp + 0.001f);
 
-    // Fase de calibración inicial con los primeros paquetes CSI
-    if (g_calib_count < CALIB_SAMPLES) {
-        g_calib_sum += delta;
-        g_calib_count++;
-        if (g_calib_count == CALIB_SAMPLES) {
-            float avgCalib = g_calib_sum / (float)CALIB_SAMPLES;
+    float baseAlpha = (relDev < 0.05f) ? 0.02f : 0.004f;
+    g_base_amp = (1.0f - baseAlpha) * g_base_amp + baseAlpha * meanAmp;
+
+    g_win_energy_sum += relDev;
+    g_win_count++;
+
+    if (g_win_count < WIN_SIZE) return;
+
+    float winAvgDev = g_win_energy_sum / (float)g_win_count;
+    g_win_energy_sum = 0.0f;
+    g_win_count = 0;
+
+    if (g_calib_windows < CALIB_WINDOWS) {
+        g_calib_energy_sum += winAvgDev;
+        g_calib_windows++;
+        if (g_calib_windows == CALIB_WINDOWS) {
+            float avgCalib = g_calib_energy_sum / (float)CALIB_WINDOWS;
             g_noise_floor = avgCalib;
-            if (g_noise_floor < 0.008f) g_noise_floor = 0.008f;
-            if (g_noise_floor > 0.15f)  g_noise_floor = 0.15f;
+            if (g_noise_floor < 0.005f) g_noise_floor = 0.005f;
+            if (g_noise_floor > 0.12f)  g_noise_floor = 0.12f;
         }
         g_intensity = 0.0f;
         return;
     }
 
-    // Actualización lenta del piso de ruido cuando la perturbación es baja
-    if (delta < g_noise_floor * 1.4f) {
-        g_noise_floor = 0.94f * g_noise_floor + 0.06f * delta;
-        if (g_noise_floor < 0.008f) g_noise_floor = 0.008f;
-        if (g_noise_floor > 0.15f)  g_noise_floor = 0.15f;
+    if (winAvgDev < g_noise_floor * 1.08f + 0.002f) {
+        g_noise_floor = 0.97f * g_noise_floor + 0.03f * winAvgDev;
+        if (g_noise_floor < 0.005f) g_noise_floor = 0.005f;
+        if (g_noise_floor > 0.12f)  g_noise_floor = 0.12f;
     }
 
-    // Umbral de activación para evitar ruido residual en reposo
-    float threshold = g_noise_floor * 1.25f + 0.015f;
-    float excess = delta - threshold;
+    float threshold = g_noise_floor * 1.10f + 0.003f;
+    float excess = winAvgDev - threshold;
     float target = 0.0f;
 
     if (excess > 0.0f) {
-        // Ajusta 0.08f hacia abajo (ej. 0.05f) si quieres llegar a rojo más rápido
-        target = excess / 0.08f;
+        target = excess / 0.015f;
         if (target > 1.0f) target = 1.0f;
     }
 
-    float alpha = (target > g_intensity) ? 0.65f : 0.22f;
+    float alpha = (target > g_intensity) ? 0.90f : 0.35f;
     g_intensity = (1.0f - alpha) * g_intensity + alpha * target;
 }
 
@@ -144,7 +152,7 @@ void connectWiFi() {
 
 void setup() {
     Serial.begin(115200);
-    delay(300);
+    delay(1200);
 
     rgbLed.begin();
     updateLedFromIntensity(0.0f);
@@ -161,20 +169,31 @@ void loop() {
     }
 
     static uint32_t lastSend = 0;
-    if (millis() - lastSend >= 50) {
-        lastSend = millis();
+    static uint32_t lastKick = 0;
+    static float lastLedVal = -1.0f;
 
+    uint32_t now = millis();
+
+    if (now - lastKick >= 70) {
+        lastKick = now;
         IPAddress gw = WiFi.gatewayIP();
         if (gw != INADDR_NONE) {
             udp.beginPacket(gw, GATEWAY_PING_PORT);
             udp.print("csi_kick");
             udp.endPacket();
         }
+    }
+
+    if (now - lastSend >= 25) {
+        lastSend = now;
 
         float currentIntensity = g_intensity;
         uint32_t pkts = g_csi_packets;
 
-        updateLedFromIntensity(currentIntensity);
+        if (fabsf(currentIntensity - lastLedVal) >= 0.04f) {
+            lastLedVal = currentIntensity;
+            updateLedFromIntensity(currentIntensity);
+        }
 
         char payload[128];
         snprintf(payload, sizeof(payload),
