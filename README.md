@@ -8,4 +8,4 @@ Requisitos de uso:
 
 - Router para usar wifi local (Canal fijo y frecuencia 2.4Ghz obligatoria)
 - 2 placas arduino ESP32-S3 cargados con el código base (dentro del repositorio)
-- Celular android para cargar la aplicación
+- Celular android para cargar la aplicación con IP fija configurada
